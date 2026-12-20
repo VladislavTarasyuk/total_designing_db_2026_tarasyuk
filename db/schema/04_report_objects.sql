@@ -5,9 +5,14 @@ SET search_path = tarasyuk_food, exts, public;
 
 -- ---------------------------------------------------------------------
 -- FOOD-106. Статистика по ресторанам (контракт с бэкендом: имена колонок менять нельзя, BR-13.2)
--- Оптимизация (BR-11.8): без оконных функций, без коррелированных подзапросов;
---   "order" читается дважды по разным задачам (клиенты+суммы / блюда), DISTINCT ON вместо ROW_NUMBER.
---   Итоги ресторана считаются из уже сгруппированного rc, а не новым сканом заказов.
+-- Оптимизация (BR-11.8):
+--   * таблица "order" читается ОДИН раз: CTE d (MATERIALIZED) отбирает доставленные заказы,
+--     дальше все агрегаты строятся из d, а не из новых сканов "order";
+--   * total_amount / avg_amount — обычные SUM / AVG, без оконных функций и подзапросов;
+--   * лучший клиент / лучшее блюдо — DISTINCT ON по убыванию счётчика. При равенстве берётся
+--     любая из равных строк (по ТЗ «если несколько — случайный»), отдельной сортировки по random() нет.
+--   * ресторан в order_structure определяется заказом d (триггер гарантирует, что блюдо — из ресторана заказа),
+--     поэтому join с product не нужен.
 -- best_user = client.login (BR-2.6).
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION get_statistic()
@@ -17,32 +22,31 @@ RETURNS TABLE (restaurant_name   varchar,
                avg_amount        numeric,
                best_user         varchar)
 LANGUAGE sql STABLE SET search_path = tarasyuk_food, exts, public AS $$
-    WITH rc AS (                      -- по паре ресторан+клиент: число доставленных заказов и сумма
-        SELECT o.restaurant_id, o.client_id, count(*) AS cnt, sum(o.total_amount) AS amt
+    WITH d AS MATERIALIZED (
+        SELECT o.order_id, o.restaurant_id, o.client_id, o.total_amount
           FROM "order" o
          WHERE o.status = 'доставлен'
-         GROUP BY o.restaurant_id, o.client_id
     ),
-    rt AS (                           -- итоги по ресторану
-        SELECT rc.restaurant_id, sum(rc.amt) AS total_sum, sum(rc.amt) / sum(rc.cnt) AS avg_sum
-          FROM rc GROUP BY rc.restaurant_id
+    rt AS (
+        SELECT d.restaurant_id, sum(d.total_amount) AS total_sum, avg(d.total_amount) AS avg_sum
+          FROM d
+         GROUP BY d.restaurant_id
     ),
-    bu AS (                           -- лучший клиент (при равенстве — случайный)
-        SELECT DISTINCT ON (rc.restaurant_id) rc.restaurant_id, rc.client_id
-          FROM rc
-         ORDER BY rc.restaurant_id, rc.cnt DESC, random()
+    bu AS (
+        SELECT DISTINCT ON (x.restaurant_id) x.restaurant_id, x.client_id
+          FROM (SELECT d.restaurant_id, d.client_id, count(*) AS cnt
+                  FROM d GROUP BY d.restaurant_id, d.client_id) x
+         ORDER BY x.restaurant_id, x.cnt DESC
     ),
-    bp AS (                           -- самое покупаемое блюдо (при равенстве — случайное)
-        SELECT DISTINCT ON (q.restaurant_id) q.restaurant_id, q.product_id
-          FROM (SELECT p.restaurant_id, os.product_id, sum(os.quantity) AS qty
-                  FROM order_structure os
-                  JOIN "order" o ON o.order_id = os.order_id AND o.status = 'доставлен'
-                  JOIN product p ON p.product_id = os.product_id
-                 GROUP BY p.restaurant_id, os.product_id) q
-         ORDER BY q.restaurant_id, q.qty DESC, random()
+    bp AS (
+        SELECT DISTINCT ON (x.restaurant_id) x.restaurant_id, x.product_id
+          FROM (SELECT d.restaurant_id, os.product_id, sum(os.quantity) AS qty
+                  FROM d JOIN order_structure os ON os.order_id = d.order_id
+                 GROUP BY d.restaurant_id, os.product_id) x
+         ORDER BY x.restaurant_id, x.qty DESC
     )
-    SELECT r.name,
-           pr.name,
+    SELECT r.restaurant_name,
+           pr.product_name,
            COALESCE(rt.total_sum, 0),
            round(COALESCE(rt.avg_sum, 0), 2),
            cl.login
@@ -52,17 +56,17 @@ LANGUAGE sql STABLE SET search_path = tarasyuk_food, exts, public AS $$
       LEFT JOIN client cl ON cl.client_id = bu.client_id
       LEFT JOIN bp ON bp.restaurant_id = r.restaurant_id
       LEFT JOIN product pr ON pr.product_id = bp.product_id
-     ORDER BY r.name;
+     ORDER BY r.restaurant_name;
 $$;
 
 -- ---------------------------------------------------------------------
--- FOOD-108. Отчёт "сколько денег" (BR-11.9). Месяц заказа — по delivered_at.
+-- FOOD-108. Отчёт "сколько денег" (BR-11.9). Месяц заказа — по delivery_timestamp.
 -- Непрерывная серия месяцев — рекурсивный CTE; prev_commission — LAG.
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE VIEW how_much_money AS
 WITH RECURSIVE bounds AS (
-    SELECT date_trunc('month', min(o.delivered_at)) AS first_m,
-           date_trunc('month', max(o.delivered_at)) AS last_m
+    SELECT date_trunc('month', min(o.delivery_timestamp)) AS first_m,
+           date_trunc('month', max(o.delivery_timestamp)) AS last_m
       FROM "order" o
      WHERE o.status = 'доставлен'
 ),
@@ -73,7 +77,7 @@ months AS (
       FROM months mm JOIN bounds b ON mm.m < b.last_m
 ),
 sales AS (
-    SELECT date_trunc('month', o.delivered_at) AS m,
+    SELECT date_trunc('month', o.delivery_timestamp) AS m,
            sum(o.order_amount) AS s_no,
            sum(o.total_amount) AS s_with
       FROM "order" o

@@ -56,38 +56,47 @@ CREATE TRIGGER trg_order_structure_check
     FOR EACH ROW EXECUTE FUNCTION order_structure_check();
 
 -- ---------------------------------------------------------------------
--- FOOD-105: пересчёт рейтинга
+-- FOOD-105: пересчёт рейтинга. Вся логика — внутри rating_change(), без вспомогательных функций.
+-- Срабатывает AFTER INSERT/UPDATE/DELETE на review для каждой строки.
+-- OLD — сущность до изменения (UPDATE/DELETE), NEW — после (INSERT/UPDATE): пересчитываем обе,
+-- чтобы смена entity_type / entity_id / rating у отзыва обновила все затронутые рейтинги.
+-- 'заказ' — агрегата нет (BR-9.6). Нет отзывов -> AVG = NULL -> rating = NULL (BR-9.7).
+-- Рекурсии нет: триггер меняет product/restaurant, а не review.
 -- ---------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION review_recalc_rating(p_type review_entity_type, p_id uuid) RETURNS void
-LANGUAGE plpgsql SET search_path = tarasyuk_food, exts, public AS $$
-BEGIN
-    IF p_type = 'блюдо' THEN
-        UPDATE product
-           SET rating = (SELECT round(avg(r.rating), 2) FROM review r
-                         WHERE r.entity_type = 'блюдо' AND r.entity_id = p_id)
-         WHERE product_id = p_id;
-    ELSIF p_type = 'ресторан' THEN
-        UPDATE restaurant
-           SET rating = (SELECT round(avg(r.rating), 2) FROM review r
-                         WHERE r.entity_type = 'ресторан' AND r.entity_id = p_id)
-         WHERE restaurant_id = p_id;
-    END IF;  -- 'заказ': агрегата нет (BR-9.6)
-END $$;
-
 CREATE OR REPLACE FUNCTION rating_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path = tarasyuk_food, exts, public AS $$
 BEGIN
     IF TG_OP IN ('UPDATE', 'DELETE') THEN
-        PERFORM review_recalc_rating(OLD.entity_type, OLD.entity_id);
+        IF OLD.entity_type = 'блюдо' THEN
+            UPDATE product
+               SET rating = (SELECT avg(r.rating) FROM review r
+                              WHERE r.entity_type = 'блюдо' AND r.entity_id = OLD.entity_id)
+             WHERE product_id = OLD.entity_id;
+        ELSIF OLD.entity_type = 'ресторан' THEN
+            UPDATE restaurant
+               SET rating = (SELECT avg(r.rating) FROM review r
+                              WHERE r.entity_type = 'ресторан' AND r.entity_id = OLD.entity_id)
+             WHERE restaurant_id = OLD.entity_id;
+        END IF;
     END IF;
+
     IF TG_OP IN ('INSERT', 'UPDATE') THEN
-        -- при UPDATE без смены сущности второй пересчёт идемпотентен
-        PERFORM review_recalc_rating(NEW.entity_type, NEW.entity_id);
+        IF NEW.entity_type = 'блюдо' THEN
+            UPDATE product
+               SET rating = (SELECT avg(r.rating) FROM review r
+                              WHERE r.entity_type = 'блюдо' AND r.entity_id = NEW.entity_id)
+             WHERE product_id = NEW.entity_id;
+        ELSIF NEW.entity_type = 'ресторан' THEN
+            UPDATE restaurant
+               SET rating = (SELECT avg(r.rating) FROM review r
+                              WHERE r.entity_type = 'ресторан' AND r.entity_id = NEW.entity_id)
+             WHERE restaurant_id = NEW.entity_id;
+        END IF;
     END IF;
+
     RETURN NULL;   -- AFTER-триггер: возвращаемое значение игнорируется
 END $$;
 
--- AFTER + обновляем product/restaurant, а не review -> рекурсии нет
 CREATE TRIGGER trg_rating_change
     AFTER INSERT OR UPDATE OR DELETE ON review
     FOR EACH ROW EXECUTE FUNCTION rating_change();
@@ -123,3 +132,15 @@ END $$;
 CREATE TRIGGER trg_payment_sync_order_status
     AFTER INSERT OR UPDATE OR DELETE ON payment
     FOR EACH ROW EXECUTE FUNCTION payment_sync_order_status();
+
+-- ---------------------------------------------------------------------
+-- Документация к триггерным функциям (их нет в ТЗ, поэтому описаны явно; подробнее — constraints.md)
+-- ---------------------------------------------------------------------
+COMMENT ON FUNCTION review_check() IS
+  'BEFORE INSERT/UPDATE review: entity_id обязан соответствовать entity_type и относиться к заказу order_id (BR-9.1, BR-9.2). Полиморфную ссылку обычным FK не выразить.';
+COMMENT ON FUNCTION order_structure_check() IS
+  'BEFORE INSERT/UPDATE order_structure: блюдо принадлежит ресторану заказа (BR-7.3). Триггер вместо копии restaurant_id в order_structure, чтобы не нарушать 3НФ.';
+COMMENT ON FUNCTION rating_change() IS
+  'AFTER INSERT/UPDATE/DELETE review: пересчитывает product.rating / restaurant.rating как AVG(review.rating); при отсутствии отзывов NULL (FOOD-105, BR-9.6, BR-9.7).';
+COMMENT ON FUNCTION payment_sync_order_status() IS
+  'AFTER INSERT/UPDATE/DELETE payment: пересчитывает order.pay_status по попыткам оплаты (BR-8.7).';
